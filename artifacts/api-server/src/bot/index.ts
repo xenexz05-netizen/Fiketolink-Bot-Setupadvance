@@ -11,18 +11,31 @@ const CHANNEL_USERNAME   = "PrimeAutoBotz";
 const BOT_USERNAME       = "filetolink_05bot";
 
 // ── Admin detection ───────────────────────────────────────────────────────────
-// Set ADMIN_USER_IDS in env as comma-separated Telegram user IDs, e.g. "123456,789012"
-// Falls back to single ADMIN_USER_ID for convenience.
-const ADMIN_IDS = new Set<number>(
+// Two ways to be recognised as admin (either is sufficient):
+//   1. Your Telegram user ID is in ADMIN_USER_IDS / ADMIN_USER_ID env var
+//   2. You are a creator or administrator of the LOG_CHANNEL_ID channel
+//
+// Option 2 requires no extra config — if you own the log channel you're auto-admin.
+// Option 1: set ADMIN_USER_IDS=123456,789012  (comma-separated numeric IDs)
+const HARDCODED_ADMIN_IDS = new Set<number>(
   (process.env.ADMIN_USER_IDS ?? process.env.ADMIN_USER_ID ?? "")
     .split(",")
     .map(s => parseInt(s.trim(), 10))
     .filter(n => !isNaN(n) && n > 0),
 );
 
-function isAdmin(userId: number | undefined): boolean {
+async function isAdmin(userId: number | undefined): Promise<boolean> {
   if (!userId) return false;
-  return ADMIN_IDS.has(userId);
+  // Fast path: explicitly listed in env
+  if (HARDCODED_ADMIN_IDS.has(userId)) return true;
+  // Fallback: check if the user is an admin/creator of the log channel
+  if (LOG_CHANNEL_ID) {
+    try {
+      const member = await bot.telegram.getChatMember(LOG_CHANNEL_ID, userId);
+      return member.status === "creator" || member.status === "administrator";
+    } catch {}
+  }
+  return false;
 }
 
 // ── Pending admin broadcast state ─────────────────────────────────────────────
@@ -208,7 +221,7 @@ bot.use(async (ctx, next) => {
   const userId = ctx.from?.id;
   if (!userId) return next();
   // Admins bypass channel check
-  if (isAdmin(userId)) return next();
+  if (await isAdmin(userId)) return next();
   const isMember = await isUserChannelMember(userId);
   if (!isMember) {
     try {
@@ -291,7 +304,7 @@ bot.start(async (ctx) => {
 // ── /goforuser — admin broadcast command ─────────────────────────────────────
 bot.command("goforuser", async (ctx) => {
   if (ctx.chat?.type !== "private") return;
-  if (!isAdmin(ctx.from?.id)) {
+  if (!await isAdmin(ctx.from?.id)) {
     await ctx.reply("❌ Unauthorized.");
     return;
   }
@@ -314,7 +327,7 @@ bot.command("goforuser", async (ctx) => {
 // ── /stats — admin only ───────────────────────────────────────────────────────
 bot.command("stats", async (ctx) => {
   if (ctx.chat?.type !== "private") return;
-  if (!isAdmin(ctx.from?.id)) {
+  if (!await isAdmin(ctx.from?.id)) {
     await ctx.reply("❌ Unauthorized.");
     return;
   }
@@ -337,7 +350,7 @@ bot.command("stats", async (ctx) => {
 
 // ── /cancel — cancel pending broadcast ───────────────────────────────────────
 bot.command("cancel", async (ctx) => {
-  if (ctx.chat?.type !== "private" || !isAdmin(ctx.from?.id)) return;
+  if (ctx.chat?.type !== "private" || !await isAdmin(ctx.from?.id)) return;
   if (pendingBroadcast.delete(ctx.from.id)) {
     await ctx.reply("✅ Broadcast cancelled.");
   } else {
@@ -352,7 +365,7 @@ bot.on("message", async (ctx) => {
   const adminId = ctx.from?.id;
 
   // ── Admin broadcast intercept ─────────────────────────────────────────────
-  if (adminId && isAdmin(adminId) && pendingBroadcast.has(adminId)) {
+  if (adminId && pendingBroadcast.has(adminId) && await isAdmin(adminId)) {
     pendingBroadcast.delete(adminId);
     await handleBroadcast(ctx);
     return;
@@ -413,9 +426,6 @@ bot.on("message", async (ctx) => {
     width = photo.width || null;  height = photo.height || null;
   } else {
     // Not a file — if admin, remind them about /goforuser syntax
-    if (adminId && isAdmin(adminId) && (msg.text?.startsWith("/") === false)) {
-      // just ignore non-command text from admin
-    }
     return;
   }
 

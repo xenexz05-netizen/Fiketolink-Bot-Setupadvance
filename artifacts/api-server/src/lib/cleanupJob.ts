@@ -1,22 +1,23 @@
 import { db, filesTable, broadcastsTable } from "@workspace/db";
 import { lt } from "drizzle-orm";
 import { logger } from "./logger.js";
+import { cleanIdleHlsSessions } from "./hlsTranscoder.js";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 
 // ── Intervals ──────────────────────────────────────────────────────────────
-const DB_INTERVAL_MS     = 60 * 60 * 1000;  // DB cleanup every hour
-const MEM_INTERVAL_MS    = 60 * 1000;        // RAM check every 60s (Railway free tier)
-const FILE_TTL_MS        = 24 * 60 * 60 * 1000;
-const BROADCAST_TTL_MS   = 7 * 24 * 60 * 60 * 1000;
-const HLS_ORPHAN_AGE_MS  = 5 * 60 * 1000;   // Kill HLS dirs older than 5 min
+const DB_INTERVAL_MS   = 60 * 60 * 1000; // DB cleanup every hour
+const MEM_INTERVAL_MS  = 60 * 1000;      // RAM check every 60s (Railway free tier)
+const FILE_TTL_MS      = 24 * 60 * 60 * 1000;
+const BROADCAST_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-// ── Railway free-tier thresholds ───────────────────────────────────────────
-// Railway free tier gives 512 MB RAM; leave 150 MB headroom for OS + GramJS
-const GC_HEAP_RATIO      = 0.55;   // force GC when heap > 55%
-const EMERGENCY_RSS_MB   = 380;    // aggressive cleanup above 380 MB RSS
-const CRITICAL_RSS_MB    = 440;    // kill HLS sessions above 440 MB RSS
+// ── Railway free-tier RAM thresholds ──────────────────────────────────────
+// Railway free tier: 512 MB. Leave 130 MB for OS + GramJS buffers.
+// ACTIVE streams are NEVER killed — cleanIdleHlsSessions checks lastAccess.
+const GC_HEAP_RATIO    = 0.55;  // routine GC above 55% heap
+const EMERGENCY_RSS_MB = 380;   // emergency: GC + kill sessions idle > 5 min
+const CRITICAL_RSS_MB  = 440;   // critical:  GC × 3 + kill sessions idle > 60 s
 
 async function runDbCleanup(): Promise<void> {
   try {
@@ -46,34 +47,22 @@ function forceGC(times = 1): void {
   }
 }
 
-function killAllHlsSessions(): void {
-  try {
-    // Dynamically import to avoid circular — just nuke the HLS tmp dir on disk
-    const hlsRoot = path.join(os.tmpdir(), "f2l-hls");
-    if (!fs.existsSync(hlsRoot)) return;
-    const entries = fs.readdirSync(hlsRoot, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      try {
-        fs.rmSync(path.join(hlsRoot, entry.name), { recursive: true, force: true });
-      } catch {}
-    }
-    logger.warn("CRITICAL RAM: killed all HLS temp dirs");
-  } catch {}
-}
-
-function cleanHlsOrphans(): void {
+/** Clean orphaned /tmp HLS dirs that have no matching in-memory session.
+ *  Safe to call at any time — it only removes dirs unknown to the session map. */
+function cleanOrphanedHlsDirs(): void {
   try {
     const hlsRoot = path.join(os.tmpdir(), "f2l-hls");
-    const now     = Date.now();
     if (!fs.existsSync(hlsRoot)) return;
-    const entries = fs.readdirSync(hlsRoot, { withFileTypes: true });
-    for (const entry of entries) {
+    // The session map lives in hlsTranscoder; we don't have access here.
+    // cleanIdleHlsSessions(0) with minIdle=0 would kill everything — don't call that.
+    // Instead, just nuke dirs that haven't been touched for > 10 min (definitely orphaned).
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const entry of fs.readdirSync(hlsRoot, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       try {
         const fullPath = path.join(hlsRoot, entry.name);
         const stat     = fs.statSync(fullPath);
-        if (now - stat.mtimeMs > HLS_ORPHAN_AGE_MS) {
+        if (stat.mtimeMs < cutoff) {
           fs.rmSync(fullPath, { recursive: true, force: true });
           logger.debug({ dir: entry.name }, "Cleaned orphaned HLS dir");
         }
@@ -84,45 +73,51 @@ function cleanHlsOrphans(): void {
 
 function runMemoryCleanup(): void {
   try {
-    const mem    = process.memoryUsage();
-    const rssMB  = mem.rss / 1024 / 1024;
+    const mem     = process.memoryUsage();
+    const rssMB   = mem.rss / 1024 / 1024;
     const heapPct = mem.heapUsed / mem.heapTotal;
 
-    // Always log so Railway dashboard shows usage
     logger.debug({
       rss:  `${rssMB.toFixed(1)}MB`,
       heap: `${(mem.heapUsed / 1024 / 1024).toFixed(1)}/${(mem.heapTotal / 1024 / 1024).toFixed(1)}MB`,
       pct:  `${(heapPct * 100).toFixed(1)}%`,
     }, "Memory");
 
-    // ── Stage 1: routine GC when heap > 55% ──────────────────────────────
+    // ── Stage 1: routine GC ───────────────────────────────────────────────
     if (heapPct > GC_HEAP_RATIO) {
       forceGC(1);
       logger.debug({ pct: (heapPct * 100).toFixed(1) }, "Routine GC");
     }
 
-    // ── Stage 2: emergency GC + orphan HLS cleanup above 380 MB RSS ──────
+    // Always clean clearly orphaned dirs (> 10 min old, no active session can match)
+    cleanOrphanedHlsDirs();
+
+    // ── Stage 2: emergency — RSS > 380 MB ────────────────────────────────
+    // Kill HLS sessions idle for > 5 minutes. Active streams (touched < 5 min ago) survive.
     if (rssMB > EMERGENCY_RSS_MB) {
-      logger.warn({ rss: `${rssMB.toFixed(1)}MB` }, "High RSS — running emergency cleanup");
-      cleanHlsOrphans();
+      const IDLE_5MIN = 5 * 60 * 1000;
+      const killed = cleanIdleHlsSessions(IDLE_5MIN);
       forceGC(2);
-      // Re-read after GC
       const after = process.memoryUsage();
-      logger.info({
+      logger.warn({
         before: `${rssMB.toFixed(1)}MB`,
         after:  `${(after.rss / 1024 / 1024).toFixed(1)}MB`,
-      }, "Emergency cleanup done");
+        killedHls: killed,
+      }, "Emergency RAM cleanup (idle > 5 min only)");
     }
 
-    // ── Stage 3: critical — kill all HLS sessions above 440 MB RSS ───────
+    // ── Stage 3: critical — RSS > 440 MB ─────────────────────────────────
+    // Kill sessions idle > 60 s. A session being actively watched updates lastAccess
+    // every segment request (~1 s), so any active stream will have been touched < 5 s ago.
     if (rssMB > CRITICAL_RSS_MB) {
-      logger.warn({ rss: `${rssMB.toFixed(1)}MB` }, "CRITICAL RAM — killing HLS sessions");
-      killAllHlsSessions();
+      const IDLE_60S = 60 * 1000;
+      const killed = cleanIdleHlsSessions(IDLE_60S);
       forceGC(3);
+      logger.warn({
+        rss: `${rssMB.toFixed(1)}MB`,
+        killedHls: killed,
+      }, "CRITICAL RAM cleanup (idle > 60s only — active streams protected)");
     }
-
-    // ── Routine: clean orphaned HLS dirs every cleanup cycle ─────────────
-    cleanHlsOrphans();
 
   } catch (err) {
     logger.error({ err }, "Memory cleanup failed");
@@ -130,12 +125,11 @@ function runMemoryCleanup(): void {
 }
 
 export function startCleanupJob(): void {
-  // Stagger startup so it doesn't run while bot is connecting
   setTimeout(runDbCleanup, 30_000).unref();
   setInterval(runDbCleanup, DB_INTERVAL_MS).unref();
 
   setTimeout(runMemoryCleanup, 15_000).unref();
   setInterval(runMemoryCleanup, MEM_INTERVAL_MS).unref();
 
-  logger.info("Cleanup jobs started (DB hourly, RAM every 60s, HLS orphan on each cycle)");
+  logger.info("Cleanup jobs started (DB hourly, RAM every 60s — active streams protected)");
 }

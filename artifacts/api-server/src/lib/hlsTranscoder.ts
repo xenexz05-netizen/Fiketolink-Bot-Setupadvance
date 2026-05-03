@@ -288,27 +288,37 @@ export async function getSegmentFile(videoId: string, segName: string, req?: any
   return p;
 }
 
-// Aggressive GC every 3 min on free tier
-setInterval(() => {
+// ── Exported cleanup — used by cleanupJob for RAM management ─────────────────
+// Only kills sessions that have been idle for at least `minIdleMs`.
+// Sessions accessed within the last `minIdleMs` ms are considered ACTIVE and
+// are NEVER touched — this ensures streaming is never interrupted.
+export function cleanIdleHlsSessions(minIdleMs: number): number {
   const now = Date.now();
+  let killed = 0;
   for (const [id, s] of sessions) {
-    if (now - s.lastAccess > SESSION_TTL_MS) {
+    const idleMs = now - s.lastAccess;
+    if (idleMs > minIdleMs) {
       try { s.ffmpeg?.kill("SIGKILL"); } catch {}
       try { fs.rmSync(s.dir, { recursive: true, force: true }); } catch {}
       sessions.delete(id);
-      logger.info({ id }, "HLS: cleaned stale session");
+      logger.info({ id, idleSec: Math.floor(idleMs / 1000) }, "HLS: evicted idle session");
+      killed++;
     }
   }
-  // Also nuke /tmp HLS entirely if no active sessions
+  // Only wipe /tmp HLS dirs that are NOT tracked in the sessions map
   if (sessions.size === 0) {
     try {
       const entries = fs.readdirSync(HLS_TMP_ROOT);
-      if (entries.length > 0) {
-        for (const e of entries) {
-          try { fs.rmSync(path.join(HLS_TMP_ROOT, e), { recursive: true, force: true }); } catch {}
-        }
-        logger.debug("HLS: cleared tmp (no active sessions)");
+      for (const e of entries) {
+        try { fs.rmSync(path.join(HLS_TMP_ROOT, e), { recursive: true, force: true }); } catch {}
       }
+      if (entries.length > 0) logger.debug("HLS: cleared tmp (no active sessions)");
     } catch {}
   }
+  return killed;
+}
+
+// Routine stale-session reaper — runs every 3 min, respects SESSION_TTL_MS
+setInterval(() => {
+  cleanIdleHlsSessions(SESSION_TTL_MS);
 }, 3 * 60_000).unref();
