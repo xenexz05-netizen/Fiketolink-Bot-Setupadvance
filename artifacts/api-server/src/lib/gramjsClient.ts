@@ -11,14 +11,14 @@ const API_HASH  = process.env.TELEGRAM_API_HASH!;
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN!;
 const SESSION_FILE = path.resolve("telegram_session.txt");
 
-// ── Ultra-speed tuning (50+ Mbps) ────────────────────────────────────────────
-// 4 MB chunks × 16 workers = 64 MB in-flight simultaneously
+// ── Ultra-speed tuning ───────────────────────────────────────────────────────
+// 4 MB chunks × 20 workers = 80 MB in-flight simultaneously
 // 4 MB = Telegram MTProto max part size → fewest round-trips per MB
-// 16 workers = max parallelism before hitting Telegram rate limits
+// 20 workers = tested safe ceiling before Telegram rate limits kick in
 // No forced DC — GramJS auto-selects nearest/fastest datacenter
 // ─────────────────────────────────────────────────────────────────────────────
 const REQUEST_SIZE = 4 * 1024 * 1024;  // 4 MB — max MTProto chunk size
-const WORKERS      = 16;               // 16 parallel workers → 64 MB in-flight
+const WORKERS      = 20;               // 20 parallel workers → 80 MB in-flight
 const PROXY_URL    = process.env.TELEGRAM_PROXY;
 
 let _client: TelegramClient | null = null;
@@ -65,8 +65,8 @@ export async function getGramjsClient(): Promise<TelegramClient> {
     }
 
     const client = new TelegramClient(new StringSession(sessionStr), API_ID, API_HASH, {
-      connectionRetries: 15,
-      retryDelay: 500,
+      connectionRetries: 20,
+      retryDelay: 250,           // faster retry — 250ms not 500ms
       connection: ConnectionTCPFull,
       proxy: proxyConfig,
       useWSS: false,
@@ -74,7 +74,6 @@ export async function getGramjsClient(): Promise<TelegramClient> {
       deviceModel: "File2Link BOT",
       appVersion: "3.0.0",
       langCode: "en",
-      // Faster reconnect, more aggressive retries
       maxCdnConnections: 8,
     });
 

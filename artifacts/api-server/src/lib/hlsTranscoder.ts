@@ -14,15 +14,15 @@ fs.mkdirSync(HLS_TMP_ROOT, { recursive: true });
 // hls_list_size=0: keep ALL segments so seeking works across entire video
 // MAX_CONCURRENT=3: 3 simultaneous ffmpeg sessions without OOM
 // ─────────────────────────────────────────────────────────────────────────
-const SESSION_TTL_MS     = 10 * 60 * 1000; // 10 min idle eviction
-const MAX_CONCURRENT     = 3;
-const STARTUP_TIMEOUT_MS = 45_000;          // 45s max to first segment
-const SEGMENT_WAIT_MS    = 15_000;          // 15s max per segment
+const SESSION_TTL_MS     = 5 * 60 * 1000;  // 5 min idle eviction (was 10 — saves RAM)
+const MAX_CONCURRENT     = 2;              // 2 sessions max on Railway free tier
+const STARTUP_TIMEOUT_MS = 45_000;
+const SEGMENT_WAIT_MS    = 15_000;
 
-const HLS_SEGMENT_TIME    = 1;   // 1s segments — instant start, zero buffer
+const HLS_SEGMENT_TIME    = 1;   // 1s segments — instant start
 const HLS_TARGET_DURATION = 2;
 const HLS_LIST_SIZE       = 0;   // keep ALL segments — full seek support
-const HLS_PREBUFFER_SEGS  = 4;   // wait for 4 segments before serving playlist
+const HLS_PREBUFFER_SEGS  = 2;   // 2 segments (2s) ready before serving — saves RAM vs 4
 
 interface HlsSession {
   id: string;
