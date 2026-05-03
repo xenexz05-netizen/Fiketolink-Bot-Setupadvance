@@ -145,13 +145,12 @@ router.get("/stream-page/:id", async (req, res) => {
     const streamUrl      = `/api/stream/${file.id}`;
     const videoStreamUrl = `/api/stream-video/${file.id}`;
     const downloadUrl    = `/api/download/${file.id}`;
+    const hlsUrl         = `/api/hls/${file.id}/index.m3u8`;
     const fileLabel      = file.fileName || "Untitled File";
 
     try {
       const broadcasts = await db.select().from(broadcastsTable).orderBy(desc(broadcastsTable.createdAt)).limit(20);
       broadcasts.reverse();
-
-      const _baseUrl = process.env.BASE_URL || `http://localhost:${process.env.PORT || 8080}`;
 
       const noticesInitial = JSON.stringify(broadcasts.map(b => {
         const isFileType  = b.fileType === "video" || b.fileType === "animation" || b.fileType === "video_note";
@@ -167,10 +166,11 @@ router.get("/stream-page/:id", async (req, res) => {
             isVideo: isFileType || (b.mimeType ? b.mimeType.startsWith("video/") : false),
             isAudio: isAudioType || (b.mimeType ? b.mimeType.startsWith("audio/") : false),
             isImage: isImageType || (b.mimeType ? b.mimeType.startsWith("image/") : false),
-            streamUrl:      b.fileId ? `${_baseUrl}/api/stream-page/${b.fileId}` : null,
-            downloadUrl:    b.fileId ? `${_baseUrl}/api/download/${b.fileId}` : null,
-            rawStreamUrl:   b.fileId ? `${_baseUrl}/api/stream/${b.fileId}` : null,
-            videoStreamUrl: b.fileId ? `${_baseUrl}/api/stream-video/${b.fileId}` : null,
+            streamUrl:    b.fileId ? `/api/stream-page/${b.fileId}` : null,
+            downloadUrl:  b.fileId ? `/api/download/${b.fileId}` : null,
+            rawStreamUrl: b.fileId ? `/api/stream/${b.fileId}` : null,
+            vidStreamUrl: b.fileId ? `/api/stream-video/${b.fileId}` : null,
+            hlsUrl:       b.fileId ? `/api/hls/${b.fileId}/index.m3u8` : null,
             createdAt: b.createdAt instanceof Date ? b.createdAt.toISOString() : String(b.createdAt),
           };
         } catch { return null; }
@@ -178,56 +178,16 @@ router.get("/stream-page/:id", async (req, res) => {
 
       const typeLabel = getFileTypeLabel(file.fileType, file.mimeType);
       const sizeLabel = formatFileSize(file.fileSize);
-      const isVideo   = file.mimeType?.startsWith("video/") || file.fileType === "video" || file.fileType === "animation" || file.fileType === "video_note";
-      const isAudio   = file.isAudio || file.mimeType?.startsWith("audio/") || file.fileType === "audio" || file.fileType === "voice";
-      const isImage   = file.mimeType?.startsWith("image/") || file.fileType === "photo" || file.fileType === "sticker";
 
-      const hlsPlaylistUrl    = `/api/hls/${file.id}/index.m3u8`;
-      const nativeBrowserFmts = ["video/mp4", "video/webm", "video/ogg"];
-      const canPlayNative     = nativeBrowserFmts.includes(file.mimeType || "");
+      const isVideo = !!(file.mimeType?.startsWith("video/") || file.fileType === "video" || file.fileType === "animation" || file.fileType === "video_note");
+      const isAudio = !!(file.isAudio || file.mimeType?.startsWith("audio/") || file.fileType === "audio" || file.fileType === "voice");
+      const isImage = !!(file.mimeType?.startsWith("image/") || file.fileType === "photo" || file.fileType === "sticker");
 
-      let mediaPlayer = "";
-
-      if (isVideo) {
-        mediaPlayer = `
-        <div class="media-container" id="player-wrap">
-          <video
-            id="vjs-player"
-            class="video-js vjs-big-play-centered vjs-theme-custom"
-            controls
-            playsinline
-            preload="auto"
-            style="width:100%;height:auto;min-height:200px;"
-            data-setup='{}'
-          ></video>
-        </div>`;
-      } else if (isAudio) {
-        const unsupported = ["audio/ac3", "audio/eac3", "audio/x-ac3", "audio/truehd", "audio/dts", "audio/x-dts"];
-        const canPlay     = !unsupported.includes(file.mimeType || "");
-        mediaPlayer = canPlay
-          ? `<div class="media-container audio-container">
-               <div class="audio-icon">🎵</div>
-               <audio id="player" controls preload="auto" style="width:100%;">
-                 <source src="${streamUrl}" type="${file.mimeType || "audio/mpeg"}">
-               </audio>
-             </div>`
-          : `<div class="media-container no-preview">
-               <div class="no-preview-icon">🔊</div>
-               <p>Audio format (<code>${escHtml(file.mimeType || "unknown")}</code>) cannot play in browser.</p>
-               <p>Download and open in VLC.</p>
-             </div>`;
-      } else if (isImage) {
-        mediaPlayer = `
-          <div class="media-container image-container">
-            <img src="${streamUrl}" alt="${escHtml(fileLabel)}" loading="lazy" />
-          </div>`;
-      } else {
-        mediaPlayer = `
-          <div class="media-container no-preview">
-            <div class="no-preview-icon">📄</div>
-            <p>No preview for this file type.</p>
-          </div>`;
-      }
+      const NATIVE_VIDEO_MIMES = ["video/mp4", "video/webm", "video/ogg", "video/x-m4v", "video/3gpp", "video/quicktime"];
+      const NATIVE_AUDIO_MIMES = ["audio/mpeg", "audio/mp3", "audio/ogg", "audio/wav", "audio/flac", "audio/aac", "audio/mp4", "audio/webm", "audio/x-m4a", "audio/opus"];
+      const canPlayVideoNative  = NATIVE_VIDEO_MIMES.includes(file.mimeType || "");
+      const canPlayAudioNative  = NATIVE_AUDIO_MIMES.some(m => (file.mimeType || "").startsWith(m.split("/")[0]!) && NATIVE_AUDIO_MIMES.includes(file.mimeType || ""));
+      const useHlsForVideo      = isVideo && !canPlayVideoNative;
 
       const html = `<!DOCTYPE html>
 <html lang="en">
@@ -235,8 +195,7 @@ router.get("/stream-page/:id", async (req, res) => {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>${escHtml(fileLabel)} — File2Link BOT</title>
-  <link href="https://cdnjs.cloudflare.com/ajax/libs/video.js/8.10.0/video-js.min.css" rel="stylesheet">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/video.js/8.10.0/video.min.js" defer><\/script>
+  <link rel="stylesheet" href="https://cdn.plyr.io/3.7.8/plyr.css">
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Manrope:wght@400;500;700;800&display=swap');
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -244,7 +203,6 @@ router.get("/stream-page/:id", async (req, res) => {
       --neon: #00ff6a;
       --neon-2: #b7ff00;
       --glow: rgba(0,255,106,0.35);
-      --bg: #030403;
       --border: rgba(0,255,106,0.18);
       --text: #effff3;
       --muted: #9ac8a4;
@@ -254,256 +212,219 @@ router.get("/stream-page/:id", async (req, res) => {
       color: var(--text);
       font-family: 'Inter', sans-serif;
       background:
-        radial-gradient(circle at top, rgba(0,255,106,.2), transparent 34%),
-        radial-gradient(circle at bottom right, rgba(183,255,0,.08), transparent 24%),
+        radial-gradient(circle at top, rgba(0,255,106,.18), transparent 34%),
+        radial-gradient(circle at bottom right, rgba(183,255,0,.07), transparent 24%),
         linear-gradient(135deg, #010201 0%, #07100a 42%, #020202 100%);
       display: flex;
       flex-direction: column;
       align-items: center;
-      padding: 0 16px 40px;
+      padding: 0 16px 48px;
     }
     body::before {
       content: '';
       position: fixed;
       inset: 0;
       background:
-        linear-gradient(120deg, rgba(0,255,106,0.05), transparent 36%),
-        repeating-linear-gradient(180deg, transparent 0 4px, rgba(255,255,255,0.015) 4px 8px);
+        linear-gradient(120deg, rgba(0,255,106,0.04), transparent 36%),
+        repeating-linear-gradient(180deg, transparent 0 4px, rgba(255,255,255,0.012) 4px 8px);
       pointer-events: none;
+      z-index: 0;
     }
-    header, .card, footer { position: relative; z-index: 1; }
+    header, .card, footer, .watermark { position: relative; z-index: 1; }
     header {
-      width: 100%; max-width: 940px; padding: 24px 0 18px;
+      width: 100%; max-width: 960px; padding: 22px 0 16px;
       display: flex; justify-content: space-between; align-items: center;
-      border-bottom: 1px solid var(--border); margin-bottom: 26px;
+      border-bottom: 1px solid var(--border); margin-bottom: 24px;
     }
     .logo {
-      font-family: 'Manrope', sans-serif; font-weight: 800; font-size: 1.2rem;
+      font-family: 'Manrope', sans-serif; font-weight: 800; font-size: 1.18rem;
       letter-spacing: 1.6px; color: #fff; text-decoration: none;
       text-shadow: 0 0 18px var(--glow);
     }
     .logo span { color: var(--neon); }
     .card {
-      width: 100%; max-width: 940px; padding: 30px;
+      width: 100%; max-width: 960px; padding: 28px;
       background: linear-gradient(180deg, rgba(8,16,10,.95), rgba(3,5,4,.92));
-      border: 1px solid rgba(0,255,106,.16);
-      border-radius: 28px;
-      box-shadow: 0 0 0 1px rgba(255,255,255,.02), 0 24px 80px rgba(0,0,0,.55), 0 0 50px rgba(0,255,106,.12);
+      border: 1px solid rgba(0,255,106,.15);
+      border-radius: 26px;
+      box-shadow: 0 0 0 1px rgba(255,255,255,.02), 0 24px 80px rgba(0,0,0,.55), 0 0 50px rgba(0,255,106,.1);
       backdrop-filter: blur(18px);
     }
-    .meta { margin-bottom: 24px; }
+    .meta { margin-bottom: 20px; }
     .file-name {
-      font-family: 'Manrope', sans-serif; font-size: 1.55rem; font-weight: 800;
-      color: #fff; line-height: 1.2; word-break: break-word; margin-bottom: 12px;
+      font-family: 'Manrope', sans-serif; font-size: 1.5rem; font-weight: 800;
+      color: #fff; line-height: 1.2; word-break: break-word; margin-bottom: 10px;
     }
-    .tags { display: flex; flex-wrap: wrap; gap: 10px; }
+    .tags { display: flex; flex-wrap: wrap; gap: 8px; }
     .tag {
-      font-size: .76rem; letter-spacing: 1px; color: var(--muted);
+      font-size: .74rem; letter-spacing: 1px; color: var(--muted);
       border: 1px solid rgba(0,255,106,.18); background: rgba(0,0,0,.28);
-      padding: 6px 10px; border-radius: 999px;
+      padding: 5px 10px; border-radius: 999px;
     }
-    .tag.hot { color: #001406; background: linear-gradient(135deg, var(--neon), var(--neon-2)); border-color: transparent; }
-    /* ── Video/Media container ── */
-    .media-container {
-      margin: 22px 0;
-      border-radius: 22px;
+    .tag.hot { color: #001406; background: linear-gradient(135deg, var(--neon), var(--neon-2)); border-color: transparent; font-weight: 700; }
+
+    /* ── Player wrapper ── */
+    .player-wrap {
+      margin: 20px 0;
+      border-radius: 20px;
       overflow: hidden;
-      border: 1px solid rgba(0,255,106,.14);
+      border: 1px solid rgba(0,255,106,.13);
       background: #000;
       position: relative;
     }
-    /* ── Video.js custom theme ── */
-    .video-js {
+    .player-wrap video,
+    .player-wrap audio { display: block; width: 100%; }
+
+    /* ── Plyr neon theme ── */
+    .plyr {
+      --plyr-color-main: #00ff6a;
+      --plyr-audio-controls-background: rgba(3,5,4,0.96);
+      --plyr-audio-control-color: #effff3;
+      --plyr-audio-control-color-hover: #00ff6a;
+      --plyr-video-controls-background: linear-gradient(transparent, rgba(0,0,0,.85));
+      --plyr-control-spacing: 12px;
+      --plyr-range-fill-background: #00ff6a;
+      --plyr-range-thumb-background: #00ff6a;
+      --plyr-range-thumb-shadow: 0 0 0 3px rgba(0,255,106,.25);
+      --plyr-video-progress-buffered-background: rgba(0,255,106,.22);
+      --plyr-font-family: 'Inter', sans-serif;
+      --plyr-font-size-base: 14px;
+      border-radius: 20px;
       width: 100% !important;
-      height: auto !important;
-      min-height: 200px;
-      background: #000;
-      font-family: 'Inter', sans-serif;
     }
-    /* CRITICAL: absolute positioning lets vjs-tech fill the container correctly */
-    .video-js .vjs-tech {
-      position: absolute !important;
-      top: 0; left: 0;
-      width: 100% !important;
-      height: 100% !important;
+    .plyr--video { background: #000; }
+    .plyr--audio { border-radius: 20px; }
+    .plyr--full-ui input[type=range] { color: #00ff6a; }
+    .plyr__control--overlaid {
+      background: rgba(0,255,106,.18) !important;
+      border: 2px solid #00ff6a !important;
     }
-    .video-js.vjs-fill {
-      width: 100% !important;
-      height: 100% !important;
+    .plyr__control--overlaid:hover { background: rgba(0,255,106,.34) !important; box-shadow: 0 0 28px rgba(0,255,106,.45) !important; }
+    .plyr__control--overlaid svg { fill: #00ff6a; }
+    .plyr__menu__container { background: rgba(5,12,7,.97); border: 1px solid rgba(0,255,106,.2); border-radius: 12px; }
+    .plyr__menu__container .plyr__control { color: #effff3; }
+    .plyr__menu__container .plyr__control:hover { background: rgba(0,255,106,.12); }
+    .plyr__progress__buffer { color: rgba(0,255,106,.22); }
+    .plyr__volume input[type=range] { color: #00ff6a; }
+    .plyr:fullscreen { border-radius: 0; }
+    .plyr:-webkit-full-screen { border-radius: 0; }
+
+    /* ── HLS loading overlay ── */
+    .hls-loading {
+      position: absolute; inset: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 14px;
+      background: rgba(0,0,0,.7); z-index: 10; border-radius: 20px;
     }
-    .vjs-fluid, .vjs-fluid.vjs-4-3, .vjs-fluid.vjs-16-9 {
-      padding-top: 0 !important;
+    .hls-loading.hidden { display: none; }
+    .hls-spinner {
+      width: 40px; height: 40px; border: 3px solid rgba(0,255,106,.2);
+      border-top-color: #00ff6a; border-radius: 50%;
+      animation: spin .8s linear infinite;
     }
-    /* Normal mode: fill container, object-fit keeps aspect ratio */
-    .video-js video {
-      width: 100%;
-      height: 100%;
-      display: block;
-      object-fit: contain;
-      background: #000;
-    }
-    /* ── FULLSCREEN: cover entire screen with no gaps or clipping ── */
-    .video-js.vjs-fullscreen {
-      position: fixed !important;
-      top: 0 !important;
-      left: 0 !important;
-      width: 100vw !important;
-      height: 100vh !important;
-      max-width: none !important;
-      max-height: none !important;
-      z-index: 99999 !important;
-      border-radius: 0 !important;
-      border: none !important;
-      margin: 0 !important;
-      padding: 0 !important;
-      background: #000 !important;
-    }
-    .video-js.vjs-fullscreen video {
-      width: 100% !important;
-      height: 100% !important;
-      max-height: none !important;
-      object-fit: contain !important;
-    }
-    .video-js.vjs-fullscreen .vjs-tech {
-      width: 100% !important;
-      height: 100% !important;
-    }
-    /* Prevent parent container from clipping the fullscreen player */
-    .media-container:has(.vjs-fullscreen),
-    #player-wrap:has(.vjs-fullscreen) {
-      overflow: visible !important;
-    }
-    /* Control bar */
-    .video-js .vjs-control-bar {
-      background: linear-gradient(transparent, rgba(0,0,0,.85));
-      height: 42px; padding: 0 6px; display: flex; align-items: center;
-    }
-    .video-js .vjs-button > .vjs-icon-placeholder:before { line-height: 42px; }
-    .video-js .vjs-play-progress { background: var(--neon); }
-    .video-js .vjs-play-progress:before { color: var(--neon); top: -0.3em; }
-    .video-js .vjs-load-progress { background: rgba(0,255,106,.25); }
-    .video-js .vjs-slider { background: rgba(255,255,255,.2); border-radius: 2px; }
-    .video-js .vjs-volume-level { background: var(--neon); }
-    .video-js .vjs-volume-level:before { color: var(--neon); }
-    .video-js .vjs-big-play-button {
-      background: rgba(0,255,106,.18);
-      border: 2px solid var(--neon);
-      border-radius: 50%;
-      width: 72px; height: 72px;
-      line-height: 68px;
-      top: 50%; left: 50%;
-      transform: translate(-50%, -50%);
-      margin: 0;
-      transition: background .2s, box-shadow .2s;
-    }
-    .video-js:hover .vjs-big-play-button,
-    .video-js .vjs-big-play-button:focus {
-      background: rgba(0,255,106,.32);
-      box-shadow: 0 0 28px rgba(0,255,106,.45);
-    }
-    .video-js .vjs-big-play-button .vjs-icon-placeholder:before { color: var(--neon); font-size: 2.2rem; }
-    .video-js .vjs-time-control { font-size: .78rem; padding: 0 4px; }
-    .video-js .vjs-remaining-time { display: none; }
-    .vjs-loading-spinner { border-color: var(--neon) !important; }
-    .video-js .vjs-error-display .vjs-modal-dialog-content { color: var(--muted); font-size: .9rem; }
-    /* ── Audio ── */
-    .audio-container {
-      padding: 28px; display: grid; place-items: center; gap: 18px;
-      background: linear-gradient(180deg, rgba(2,8,3,.95), rgba(0,0,0,.95));
-    }
-    .audio-icon { font-size: 3.6rem; filter: drop-shadow(0 0 18px var(--glow)); }
-    .audio-container audio { width: 100%; }
+    .hls-loading p { color: var(--muted); font-size: .85rem; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
     /* ── Image ── */
-    .image-container { padding: 10px; display: flex; justify-content: center; }
-    .image-container img { max-width: 100%; max-height: 700px; object-fit: contain; }
-    /* ── No preview ── */
+    .image-wrap { display: flex; justify-content: center; padding: 10px; background: #000; border-radius: 20px; margin: 20px 0; border: 1px solid rgba(0,255,106,.13); }
+    .image-wrap img { max-width: 100%; max-height: 720px; object-fit: contain; border-radius: 12px; }
+
+    /* ── No-preview ── */
     .no-preview {
-      padding: 54px 20px; text-align: center; color: var(--muted);
+      margin: 20px 0; padding: 54px 20px; text-align: center; color: var(--muted);
       display: flex; flex-direction: column; align-items: center; gap: 12px;
+      background: rgba(0,0,0,.25); border: 1px solid rgba(0,255,106,.1); border-radius: 20px;
     }
     .no-preview-icon { font-size: 3.5rem; }
+
     /* ── Actions ── */
     .actions { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 20px; }
     .btn {
-      display: inline-flex; align-items: center; justify-content: center; gap: 10px;
-      padding: 14px 22px; border-radius: 16px; text-decoration: none;
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 13px 22px; border-radius: 14px; text-decoration: none;
       font-family: 'Manrope', sans-serif; font-weight: 800; letter-spacing: .8px;
-      border: 1px solid transparent; transition: transform .15s ease, box-shadow .15s ease;
+      border: 1px solid transparent; transition: transform .15s, box-shadow .15s;
+      font-size: .9rem;
     }
     .btn:hover { transform: translateY(-1px); }
     .btn-primary {
       color: #001406;
       background: linear-gradient(135deg, var(--neon), var(--neon-2));
-      box-shadow: 0 0 0 1px rgba(255,255,255,.05), 0 0 26px rgba(0,255,106,.22);
+      box-shadow: 0 0 0 1px rgba(255,255,255,.05), 0 0 24px rgba(0,255,106,.2);
     }
     .btn-primary:hover { box-shadow: 0 0 34px rgba(0,255,106,.38); }
+    .btn-secondary {
+      color: var(--muted);
+      background: rgba(255,255,255,.04);
+      border-color: rgba(0,255,106,.18);
+    }
+    .btn-secondary:hover { border-color: var(--neon); color: #fff; background: rgba(0,255,106,.07); }
+
     /* ── Bot CTA ── */
     .bot-cta {
       display: flex; align-items: center; gap: 10px;
-      margin-top: 22px; padding: 14px 20px;
-      background: rgba(0,255,106,.06);
-      border: 1px solid rgba(0,255,106,.22); border-radius: 14px;
-      text-decoration: none; color: var(--muted);
-      font-family: 'Manrope',sans-serif; font-size: .88rem; font-weight: 600;
+      margin-top: 20px; padding: 13px 18px;
+      background: rgba(0,255,106,.05); border: 1px solid rgba(0,255,106,.2);
+      border-radius: 14px; text-decoration: none; color: var(--muted);
+      font-family: 'Manrope',sans-serif; font-size: .86rem; font-weight: 600;
       transition: background .2s, border-color .2s, color .2s;
     }
-    .bot-cta:hover { background: rgba(0,255,106,.13); border-color: var(--neon); color: #fff; }
-    .bot-cta-icon { font-size: 1.2rem; flex-shrink: 0; }
+    .bot-cta:hover { background: rgba(0,255,106,.12); border-color: var(--neon); color: #fff; }
     .bot-cta-btn {
-      flex-shrink: 0; padding: 5px 13px;
+      flex-shrink: 0; padding: 5px 12px;
       background: var(--neon); color: #001406;
-      font-family: 'Manrope',sans-serif; font-weight: 800; font-size: .75rem;
+      font-family: 'Manrope',sans-serif; font-weight: 800; font-size: .74rem;
       border-radius: 999px; white-space: nowrap;
     }
+
     /* ── Notices ── */
-    .notices { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+    .notices { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
     .notice-item {
       border-radius: 14px;
-      background: rgba(0,255,106,.06); border: 1px solid rgba(0,255,106,.25);
-      animation: noticeIn .35s ease; overflow: hidden;
+      background: rgba(0,255,106,.05); border: 1px solid rgba(0,255,106,.22);
+      animation: noticeIn .3s ease; overflow: hidden;
     }
     .notice-item.text-notice {
       padding: 12px 18px;
-      font-family: 'Manrope',sans-serif; font-size: .97rem; font-weight: 600;
+      font-family: 'Manrope',sans-serif; font-size: .95rem; font-weight: 600;
       color: var(--neon); line-height: 1.6; word-break: break-word; white-space: pre-wrap;
     }
     .notice-item.file-notice { padding: 14px 16px; }
-    .notice-item.inline-only { padding: 0; background: #000; border: none; }
-    .notice-item.inline-only .notice-media-wrap { border-radius: 18px; overflow: hidden; }
+    .notice-item.inline-only { padding: 0; background: #000; border-color: rgba(0,255,106,.12); }
     .notice-item.inline-only video,
-    .notice-item.inline-only img { width: 100%; max-height: 480px; object-fit: contain; display: block; background: #000; }
+    .notice-item.inline-only img { width: 100%; max-height: 460px; object-fit: contain; display: block; background: #000; }
     .notice-link { color: var(--neon); text-decoration: underline; word-break: break-all; }
     .notice-file-header { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
     .notice-type-tag {
-      font-size: .66rem; letter-spacing: 1.2px; padding: 3px 9px; border-radius: 999px;
+      font-size: .65rem; letter-spacing: 1.2px; padding: 3px 9px; border-radius: 999px;
       border: 1px solid rgba(0,255,106,.3); color: var(--neon); background: rgba(0,0,0,.3);
     }
-    .notice-file-name { font-family: 'Manrope',sans-serif; font-weight: 700; font-size: .9rem; color: #fff; word-break: break-word; }
+    .notice-file-name { font-family: 'Manrope',sans-serif; font-weight: 700; font-size: .88rem; color: #fff; word-break: break-word; }
     .notice-media-wrap { border-radius: 10px; overflow: hidden; background: #000; margin-bottom: 12px; }
-    .notice-media-wrap img { width: 100%; max-height: 320px; object-fit: contain; display: block; }
-    .notice-media-wrap video, .notice-media-wrap audio { width: 100%; display: block; }
+    .notice-media-wrap img { width: 100%; max-height: 300px; object-fit: contain; display: block; }
+    .notice-media-wrap audio { width: 100%; display: block; }
     .notice-btns { display: flex; gap: 8px; flex-wrap: wrap; }
     .notice-btn {
       display: inline-flex; align-items: center; gap: 5px;
-      padding: 6px 14px; border-radius: 999px; text-decoration: none;
-      font-family: 'Manrope',sans-serif; font-size: .76rem; font-weight: 700;
-      border: 1px solid rgba(0,255,106,.28); color: var(--muted); transition: all .15s;
+      padding: 6px 13px; border-radius: 999px; text-decoration: none;
+      font-family: 'Manrope',sans-serif; font-size: .74rem; font-weight: 700;
+      border: 1px solid rgba(0,255,106,.25); color: var(--muted); transition: all .15s;
     }
     .notice-btn:hover { border-color: var(--neon); color: var(--neon); background: rgba(0,255,106,.06); }
     .notice-btn.primary { background: linear-gradient(135deg, var(--neon), var(--neon-2)); color: #001406; border-color: transparent; }
-    @keyframes noticeIn { from { opacity:0; transform:translateY(-8px); } to { opacity:1; transform:translateY(0); } }
-    /* ── Watermark ── */
-    .watermark { margin-top: 36px; margin-bottom: 10px; display: flex; justify-content: center; }
+    @keyframes noticeIn { from { opacity:0; transform:translateY(-6px); } to { opacity:1; transform:translateY(0); } }
+
+    .watermark { margin-top: 32px; display: flex; justify-content: center; }
     .watermark a {
-      font-family: 'Manrope',sans-serif; font-size: 1.15rem; font-weight: 800;
+      font-family: 'Manrope',sans-serif; font-size: 1.1rem; font-weight: 800;
       letter-spacing: 1px; text-decoration: none; color: #fff;
       text-shadow: 0 0 18px var(--glow); transition: opacity .2s;
     }
-    .watermark a:hover { opacity: .78; }
+    .watermark a:hover { opacity: .75; }
     .watermark a span { color: var(--neon); }
+
     @media (max-width: 640px) {
-      .card { padding: 20px; border-radius: 22px; }
-      .file-name { font-size: 1.18rem; }
+      .card { padding: 18px; border-radius: 20px; }
+      .file-name { font-size: 1.15rem; }
       .actions { flex-direction: column; }
       .btn { width: 100%; }
     }
@@ -513,6 +434,7 @@ router.get("/stream-page/:id", async (req, res) => {
   <header>
     <div class="logo">File2Link<span>BOT</span></div>
   </header>
+
   <div class="card">
     <div class="meta">
       <div class="file-name">${escHtml(fileLabel)}</div>
@@ -522,35 +444,193 @@ router.get("/stream-page/:id", async (req, res) => {
         ${file.fileSize ? `<span class="tag">${escHtml(sizeLabel)}</span>` : ""}
         ${file.duration ? `<span class="tag">${formatDuration(file.duration)}</span>` : ""}
         ${(file.width && file.height) ? `<span class="tag">${file.width}×${file.height}</span>` : ""}
+        ${useHlsForVideo ? `<span class="tag">HLS Transcoded</span>` : ""}
       </div>
     </div>
-    ${mediaPlayer}
-    <div class="actions">
-      <a class="btn btn-primary" href="${downloadUrl}" download="${escHtml(fileLabel)}">⬇️ Download</a>
+
+    ${isVideo ? `
+    <div class="player-wrap" id="player-wrap">
+      ${useHlsForVideo ? `<div class="hls-loading" id="hls-loading"><div class="hls-spinner"></div><p>Preparing stream…</p></div>` : ""}
+      <video id="player" playsinline preload="metadata" crossorigin="anonymous"></video>
     </div>
+    ` : isAudio ? `
+    <div class="player-wrap">
+      <audio id="player" preload="metadata" crossorigin="anonymous"></audio>
+    </div>
+    ` : isImage ? `
+    <div class="image-wrap">
+      <img src="${streamUrl}" alt="${escHtml(fileLabel)}" loading="lazy">
+    </div>
+    ` : `
+    <div class="no-preview">
+      <div class="no-preview-icon">📄</div>
+      <p>No browser preview for this file type.</p>
+      <p style="font-size:.85rem;">Download it to open with a local player.</p>
+    </div>
+    `}
+
+    <div class="actions">
+      <a class="btn btn-primary" href="${downloadUrl}">⬇️ Download</a>
+      ${(isVideo || isAudio) ? `<a class="btn btn-secondary" href="${videoStreamUrl}" target="_blank">🔗 Raw Stream URL</a>` : ""}
+    </div>
+
     <a class="bot-cta" href="https://t.me/filetolink_05bot" target="_blank" rel="noopener noreferrer">
-      <span class="bot-cta-icon">⚡</span>
+      <span style="font-size:1.1rem;">⚡</span>
       <span style="flex:1;">Convert Telegram files into instant download &amp; streaming links</span>
       <span class="bot-cta-btn">Open Bot</span>
     </a>
+
     <div id="notices" class="notices"></div>
   </div>
+
   <div class="watermark">
     <a href="https://t.me/takezo_5" target="_blank" rel="noopener noreferrer">tak<span>ezo_5</span></a>
   </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js"><\/script>
+  <script src="https://cdn.plyr.io/3.7.8/plyr.polyfilled.js"><\/script>
+
   <script>
+  (function () {
+    /* ── Server-injected data ── */
+    var IS_VIDEO      = ${JSON.stringify(isVideo)};
+    var IS_AUDIO      = ${JSON.stringify(isAudio)};
+    var MIME_TYPE     = ${JSON.stringify(file.mimeType || "")};
+    var STREAM_URL    = ${JSON.stringify(streamUrl)};
+    var VID_URL       = ${JSON.stringify(videoStreamUrl)};
+    var HLS_URL       = ${JSON.stringify(hlsUrl)};
+    var USE_HLS       = ${JSON.stringify(useHlsForVideo)};
+    var CAN_NATIVE_V  = ${JSON.stringify(canPlayVideoNative)};
+    var CAN_NATIVE_A  = ${JSON.stringify(canPlayAudioNative || isAudio)};
+
+    /* ── Plyr config ── */
+    var PLYR_CFG = {
+      controls: [
+        'play-large', 'play', 'rewind', 'fast-forward',
+        'progress', 'current-time', 'duration',
+        'mute', 'volume',
+        'captions', 'settings', 'pip', 'airplay', 'fullscreen'
+      ],
+      settings: ['speed', 'quality'],
+      speed: { selected: 1, options: [0.5, 0.75, 1, 1.25, 1.5, 2] },
+      keyboard: { focused: true, global: true },
+      tooltips: { controls: true, seek: true },
+      seekTime: 10,
+      ratio: undefined,
+    };
+
+    /* ── HLS.js config — tuned for zero stall ── */
+    var HLS_CFG = {
+      enableWorker: true,
+      lowLatencyMode: false,
+      backBufferLength: 90,
+      /* Buffer 120 s ahead — massive pre-fetch to prevent stall */
+      maxBufferLength: 120,
+      maxMaxBufferLength: 600,
+      maxBufferSize: 256 * 1024 * 1024, /* 256 MB in-RAM buffer */
+      maxBufferHole: 0.5,
+      /* Assume 10 Mbps uplink so ABR picks highest quality immediately */
+      abrEwmaDefaultEstimate: 10 * 1000 * 1000,
+      startLevel: -1,          /* auto-select highest quality first */
+      capLevelToPlayerSize: false,
+      testBandwidth: false,
+      /* Faster initial segment fetch */
+      manifestLoadingTimeOut: 15000,
+      manifestLoadingMaxRetry: 4,
+      levelLoadingTimeOut: 15000,
+      levelLoadingMaxRetry: 4,
+      fragLoadingTimeOut: 60000,
+      fragLoadingMaxRetry: 6,
+    };
+
+    var playerEl = document.getElementById('player');
+    var hlsLoadingEl = document.getElementById('hls-loading');
+    var plyrInstance = null;
+    var hlsInstance  = null;
+
+    function initPlyr() {
+      plyrInstance = new Plyr(playerEl, PLYR_CFG);
+      plyrInstance.on('ready', function () {
+        /* Autoplay muted to respect browser policies, unmute on first user gesture */
+        playerEl.muted = false;
+      });
+      return plyrInstance;
+    }
+
+    function hideLoader() {
+      if (hlsLoadingEl) hlsLoadingEl.classList.add('hidden');
+    }
+
+    /* ══ VIDEO ══ */
+    if (IS_VIDEO && playerEl) {
+      if (USE_HLS) {
+        /* Non-native format → HLS via ffmpeg transcode */
+        if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+          hlsInstance = new Hls(HLS_CFG);
+          hlsInstance.loadSource(HLS_URL);
+          hlsInstance.attachMedia(playerEl);
+          hlsInstance.on(Hls.Events.MANIFEST_PARSED, function () {
+            hideLoader();
+            initPlyr();
+          });
+          hlsInstance.on(Hls.Events.ERROR, function (_, data) {
+            if (data.fatal) {
+              switch (data.type) {
+                case Hls.ErrorTypes.NETWORK_ERROR:
+                  hlsInstance.startLoad();
+                  break;
+                case Hls.ErrorTypes.MEDIA_ERROR:
+                  hlsInstance.recoverMediaError();
+                  break;
+                default:
+                  /* Fallback to direct stream if HLS fails */
+                  hideLoader();
+                  playerEl.src = VID_URL;
+                  playerEl.type = MIME_TYPE || 'video/mp4';
+                  initPlyr();
+                  break;
+              }
+            }
+          });
+        } else if (playerEl.canPlayType('application/vnd.apple.mpegurl')) {
+          /* Safari native HLS */
+          playerEl.src = HLS_URL;
+          hideLoader();
+          initPlyr();
+        } else {
+          /* Last resort — direct stream */
+          playerEl.src = VID_URL;
+          hideLoader();
+          initPlyr();
+        }
+      } else {
+        /* Native format → direct range streaming, fastest possible */
+        playerEl.src = VID_URL;
+        if (MIME_TYPE) playerEl.type = MIME_TYPE;
+        initPlyr();
+      }
+    }
+
+    /* ══ AUDIO ══ */
+    if (IS_AUDIO && playerEl) {
+      playerEl.src = STREAM_URL;
+      if (MIME_TYPE) playerEl.type = MIME_TYPE;
+      initPlyr();
+    }
+
+    /* ══ NOTICES / SSE ══ */
     (function () {
       var noticesEl = document.getElementById('notices');
       var seenIds   = new Set();
 
-      function escHtml(s) {
+      function escH(s) {
         return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
       }
 
-      function typeLabel(b) {
+      function getLabel(b) {
         if (b.isVideo || b.fileType === 'video' || b.fileType === 'animation' || b.fileType === 'video_note') return 'VIDEO';
         if (b.isAudio || b.fileType === 'audio' || b.fileType === 'voice') return 'AUDIO';
-        if (b.isImage || b.fileType === 'photo') return 'IMAGE';
+        if (b.isImage  || b.fileType === 'photo') return 'IMAGE';
         if (b.mimeType) {
           if (b.mimeType.startsWith('video/')) return 'VIDEO';
           if (b.mimeType.startsWith('audio/')) return 'AUDIO';
@@ -559,75 +639,98 @@ router.get("/stream-page/:id", async (req, res) => {
         return 'FILE';
       }
 
-      function linkify(text) {
-        return escHtml(text).replace(/(https?:\\/\\/[^\\s<>"']+)/g, function (m) {
-          return '<a href="' + m + '" target="_blank" rel="noopener noreferrer" class="notice-link">' + m + '</a>';
+      function linkify(t) {
+        return escH(t).replace(/(https?:\\/\\/[^\\s<>"']+)/g, function(m){
+          return '<a href="'+m+'" target="_blank" rel="noopener" class="notice-link">'+m+'</a>';
         });
+      }
+
+      function buildNoticeVideo(b) {
+        /* Build an inline notice player using HLS.js for videos in the feed */
+        var fid  = b.fileId || '';
+        var hurl = b.hlsUrl  || ('/api/hls/' + fid + '/index.m3u8');
+        var vurl = b.vidStreamUrl || ('/api/stream-video/' + fid);
+        var mime = b.mimeType || 'video/mp4';
+        var nativeMimes = ['video/mp4','video/webm','video/ogg'];
+        var canNative   = nativeMimes.indexOf(mime) !== -1;
+
+        var uid = 'nv-' + fid + '-' + Date.now();
+        var html = '<div class="notice-media-wrap"><video id="'+uid+'" playsinline preload="metadata" controls style="width:100%;max-height:400px;background:#000;"></video></div>';
+
+        setTimeout(function () {
+          var vel = document.getElementById(uid);
+          if (!vel) return;
+          if (canNative) {
+            vel.src  = vurl;
+            vel.type = mime;
+          } else if (typeof Hls !== 'undefined' && Hls.isSupported()) {
+            var h = new Hls(HLS_CFG);
+            h.loadSource(hurl);
+            h.attachMedia(vel);
+          } else if (vel.canPlayType('application/vnd.apple.mpegurl')) {
+            vel.src = hurl;
+          } else {
+            vel.src = vurl;
+          }
+        }, 0);
+
+        return html;
       }
 
       function addNotice(b) {
         if (seenIds.has(b.id)) return;
         seenIds.add(b.id);
-        var el = document.createElement('div');
+        var el  = document.createElement('div');
         el.className = 'notice-item';
         el.dataset.id = b.id;
+
+        var lbl  = getLabel(b);
+        var fid  = b.fileId || '';
+        var raw  = fid ? '/api/stream/' + fid : (b.rawStreamUrl || '');
+        var dl   = b.downloadUrl || (fid ? '/api/download/' + fid : '');
+        var sp   = b.streamUrl   || (fid ? '/api/stream-page/' + fid : '');
+        var name = escH(b.fileName || 'File');
 
         if (b.type === 'text') {
           el.classList.add('text-notice');
           el.innerHTML = linkify(b.content || '');
         } else if (b.type === 'file') {
           el.classList.add('file-notice');
-          var fid = b.fileId || '';
-          var raw = fid ? '/api/stream/' + fid : (b.rawStreamUrl || '');
-          var vid = fid ? '/api/stream-video/' + fid : (b.videoStreamUrl || '');
-          var sp  = b.streamUrl  || (fid ? '/api/stream-page/' + fid : '');
-          var dl  = b.downloadUrl || (fid ? '/api/download/' + fid : '');
-          var lbl = typeLabel(b);
-          var name = escHtml(b.fileName || 'File');
 
           if (lbl === 'IMAGE' && raw) {
             el.classList.add('inline-only');
-            el.innerHTML = '<div class="notice-media-wrap"><img src="' + escHtml(raw) + '" loading="lazy" alt=""></div>';
+            el.innerHTML = '<img src="'+escH(raw)+'" loading="lazy" alt="">';
           } else if (lbl === 'VIDEO' && fid) {
-            var hls = '/api/hls/' + fid + '/index.m3u8';
-            var vid2id = 'vjsn-' + fid;
             el.classList.add('inline-only');
-            el.innerHTML = '<div class="notice-media-wrap"><video id="' + vid2id + '" class="video-js vjs-big-play-centered" controls playsinline preload="metadata" style="width:100%;min-height:160px;background:#000;"></video></div>';
-            setTimeout(function() {
-              var nel = document.getElementById(vid2id);
-              if (!nel || typeof videojs === 'undefined') return;
-              var np = videojs(nel, { controls:true, fluid:false, responsive:false, html5:{ vhs:{ overrideNative:true } } });
-              np.src({ src: hls, type: 'application/x-mpegURL' });
-              np.on('error', function() {
-                np.error(null);
-                np.src({ src: vid, type: b.mimeType || 'video/mp4' });
-              });
-            }, 0);
+            el.innerHTML = buildNoticeVideo(b);
           } else if (lbl === 'AUDIO' && raw) {
             el.innerHTML =
-              '<div class="notice-file-header"><span class="notice-type-tag">AUDIO</span><span class="notice-file-name">' + name + '</span></div>' +
-              '<div class="notice-media-wrap" style="padding:12px 0;"><audio controls preload="auto" style="width:100%;"><source src="' + escHtml(raw) + '"></audio></div>';
+              '<div class="notice-file-header"><span class="notice-type-tag">AUDIO</span><span class="notice-file-name">'+name+'</span></div>' +
+              '<div class="notice-media-wrap" style="padding:10px 0"><audio controls preload="metadata" style="width:100%"><source src="'+escH(raw)+'"></audio></div>';
           } else {
             var btns = '';
-            if (sp) btns += '<a class="notice-btn primary" href="' + escHtml(sp) + '" target="_blank">▶ Open Page</a>';
-            if (dl) btns += '<a class="notice-btn" href="' + escHtml(dl) + '" target="_blank">⬇ Download</a>';
+            if (sp) btns += '<a class="notice-btn primary" href="'+escH(sp)+'" target="_blank">▶ Open</a>';
+            if (dl) btns += '<a class="notice-btn" href="'+escH(dl)+'" target="_blank">⬇ Download</a>';
             el.innerHTML =
-              '<div class="notice-file-header"><span class="notice-type-tag">' + lbl + '</span><span class="notice-file-name">' + name + '</span></div>' +
-              (btns ? '<div class="notice-btns">' + btns + '</div>' : '');
+              '<div class="notice-file-header"><span class="notice-type-tag">'+lbl+'</span><span class="notice-file-name">'+name+'</span></div>' +
+              (btns ? '<div class="notice-btns">'+btns+'</div>' : '');
           }
         }
-        noticesEl.appendChild(el);
+
+        noticesEl.prepend(el);
       }
 
       function removeNotice(id) {
-        var el = noticesEl.querySelector('[data-id="' + id + '"]');
+        var el = noticesEl.querySelector('[data-id="'+id+'"]');
         if (el) el.remove();
         seenIds.delete(id);
       }
 
+      /* Load initial notices */
       var initial = ${noticesInitial};
-      initial.forEach(addNotice);
+      initial.slice().reverse().forEach(addNotice);
 
+      /* SSE live updates */
       function connectSse() {
         var es = new EventSource('/api/broadcasts/sse');
         es.onmessage = function (e) {
@@ -641,91 +744,8 @@ router.get("/stream-page/:id", async (req, res) => {
       }
       connectSse();
     })();
-  </script>
-  ${isVideo ? `
-  <script>
-    (function initVideoJs() {
-      var vjsEl = document.getElementById('vjs-player');
-      if (!vjsEl) return;
-      if (typeof videojs === 'undefined') {
-        setTimeout(initVideoJs, 100);
-        return;
-      }
-      var hlsSrc  = '${hlsPlaylistUrl}';
-      var mp4Src  = '${videoStreamUrl}';
-      var mime    = '${escHtml(file.mimeType || "video/mp4")}';
-      var native  = ${canPlayNative};
-
-      var player = videojs(vjsEl, {
-        controls: true,
-        autoplay: false,
-        preload: 'auto',
-        playsinline: true,
-        fluid: false,
-        responsive: false,
-        html5: {
-          vhs: {
-            overrideNative: true,
-            enableLowInitialPlaylist: false,
-            fastQualityChange: true,
-            limitRenditionByPlayerDimensions: false,
-            bufferBasedABR: false,
-            bandwidth: 50 * 1024 * 1024,
-            experimentalBufferBasedABR: false,
-          },
-          nativeVideoTracks: false,
-          nativeAudioTracks: false,
-          nativeTextTracks: false,
-        },
-        controlBar: {
-          children: [
-            'playToggle',
-            'volumePanel',
-            'currentTimeDisplay',
-            'timeDivider',
-            'durationDisplay',
-            'progressControl',
-            'playbackRateMenuButton',
-            'fullscreenToggle',
-          ],
-          playbackRates: [0.5, 0.75, 1, 1.25, 1.5, 2],
-        },
-      });
-
-      player.ready(function() {
-        try {
-          var tech = player.tech({ IWillNotUseThisInPlugins: true });
-          if (tech && tech.vhs) {
-            tech.vhs.mediaSource_ && (tech.vhs.bandwidth = 50 * 1024 * 1024);
-            if (tech.vhs.playlistController_) {
-              var pc = tech.vhs.playlistController_;
-              if (pc.mainSegmentLoader_) {
-                pc.mainSegmentLoader_.goalBufferLength_ = 60;
-                pc.mainSegmentLoader_.GOAL_BUFFER_LENGTH = 60;
-              }
-              if (pc.audioSegmentLoader_) {
-                pc.audioSegmentLoader_.goalBufferLength_ = 60;
-                pc.audioSegmentLoader_.GOAL_BUFFER_LENGTH = 60;
-              }
-            }
-          }
-        } catch(e) {}
-      });
-
-      player.src({ src: hlsSrc, type: 'application/x-mpegURL' });
-
-      player.on('error', function () {
-        var err = player.error();
-        if (err && native) {
-          console.warn('HLS failed, trying direct stream:', err);
-          player.error(null);
-          player.src({ src: mp4Src, type: mime });
-          player.load();
-          player.play();
-        }
-      });
-    })();
-  </script>` : ''}
+  })();
+  <\/script>
 </body>
 </html>`;
 
