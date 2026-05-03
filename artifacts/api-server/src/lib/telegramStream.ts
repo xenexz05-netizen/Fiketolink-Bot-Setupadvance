@@ -8,8 +8,8 @@ import { streamFileByMessage } from "./gramjsClient.js";
 // setNoDelay: disables Nagle algorithm — chunks go out immediately, no 200ms wait
 // Chunk coalescing: batch small GramJS chunks into 256 KB TCP segments
 // ──────────────────────────────────────────────────────────────────────────
-const SOCKET_WRITE_BUFFER = 16 * 1024 * 1024; // 16 MB
-const COALESCE_SIZE       = 256 * 1024;        // flush every 256 KB
+const SOCKET_WRITE_BUFFER = 32 * 1024 * 1024; // 32 MB — absorbs 20-worker bursts
+const COALESCE_SIZE       = 512 * 1024;        // flush every 512 KB — fewer syscalls
 
 function tuneSocket(res: Response): void {
   try {

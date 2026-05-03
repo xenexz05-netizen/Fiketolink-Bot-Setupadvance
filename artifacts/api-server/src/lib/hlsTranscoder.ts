@@ -79,11 +79,11 @@ function createSession(videoId: string, chatId: number, messageId: number, encod
   const copyArgs = [
     "-y",
     "-loglevel",          "error",
-    "-fflags",            "+genpts+discardcorrupt+fastseek",
-    "-probesize",         "2000000",       // 2 MB probe — fastest startup
-    "-analyzeduration",   "500000",        // 0.5s analysis — near-instant
-    "-thread_queue_size", "1024",          // large queue prevents read stalls
-    "-threads",           "2",
+    "-fflags",            "+genpts+discardcorrupt+fastseek+nobuffer",
+    "-probesize",         "524288",        // 512 KB probe — ultra-fast startup (was 2 MB)
+    "-analyzeduration",   "100000",        // 0.1s analysis (was 0.5s) — near-instant
+    "-thread_queue_size", "2048",          // larger queue, zero GramJS→ffmpeg stall
+    "-threads",           "0",             // 0 = auto — use all available CPU
     "-i",                 "pipe:0",
     "-c:v",               "copy",          // zero transcode — 0 CPU overhead
     "-c:a",               "aac",

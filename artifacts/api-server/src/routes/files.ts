@@ -451,11 +451,11 @@ router.get("/stream-page/:id", async (req, res) => {
     ${isVideo ? `
     <div class="player-wrap" id="player-wrap">
       ${useHlsForVideo ? `<div class="hls-loading" id="hls-loading"><div class="hls-spinner"></div><p>Preparing stream…</p></div>` : ""}
-      <video id="player" playsinline preload="metadata" crossorigin="anonymous"></video>
+      <video id="player" playsinline preload="auto" crossorigin="anonymous"></video>
     </div>
     ` : isAudio ? `
     <div class="player-wrap">
-      <audio id="player" preload="metadata" crossorigin="anonymous"></audio>
+      <audio id="player" preload="auto" crossorigin="anonymous"></audio>
     </div>
     ` : isImage ? `
     <div class="image-wrap">
@@ -493,15 +493,18 @@ router.get("/stream-page/:id", async (req, res) => {
   <script>
   (function () {
     /* ── Server-injected data ── */
-    var IS_VIDEO      = ${JSON.stringify(isVideo)};
-    var IS_AUDIO      = ${JSON.stringify(isAudio)};
-    var MIME_TYPE     = ${JSON.stringify(file.mimeType || "")};
-    var STREAM_URL    = ${JSON.stringify(streamUrl)};
-    var VID_URL       = ${JSON.stringify(videoStreamUrl)};
-    var HLS_URL       = ${JSON.stringify(hlsUrl)};
-    var USE_HLS       = ${JSON.stringify(useHlsForVideo)};
-    var CAN_NATIVE_V  = ${JSON.stringify(canPlayVideoNative)};
-    var CAN_NATIVE_A  = ${JSON.stringify(canPlayAudioNative || isAudio)};
+    var IS_VIDEO       = ${JSON.stringify(isVideo)};
+    var IS_AUDIO       = ${JSON.stringify(isAudio)};
+    var MIME_TYPE      = ${JSON.stringify(file.mimeType || "")};
+    var STREAM_URL     = ${JSON.stringify(streamUrl)};
+    var VID_URL        = ${JSON.stringify(videoStreamUrl)};
+    var HLS_URL        = ${JSON.stringify(hlsUrl)};
+    var USE_HLS        = ${JSON.stringify(useHlsForVideo)};
+    var CAN_NATIVE_V   = ${JSON.stringify(canPlayVideoNative)};
+    var CAN_NATIVE_A   = ${JSON.stringify(canPlayAudioNative || isAudio)};
+    /* Content dimensions — used for smart fullscreen orientation */
+    var CONTENT_WIDTH  = ${JSON.stringify(file.width  || 0)};
+    var CONTENT_HEIGHT = ${JSON.stringify(file.height || 0)};
 
     /* ── Plyr config ── */
     var PLYR_CFG = {
@@ -519,28 +522,42 @@ router.get("/stream-page/:id", async (req, res) => {
       ratio: undefined,
     };
 
-    /* ── HLS.js config — tuned for zero stall ── */
+    /* ── HLS.js config — zero-buffer, maximum speed ── */
     var HLS_CFG = {
       enableWorker: true,
       lowLatencyMode: false,
+      /* ── Buffer: pre-fetch 2 min ahead, up to 256 MB ── */
       backBufferLength: 90,
-      /* Buffer 120 s ahead — massive pre-fetch to prevent stall */
       maxBufferLength: 120,
       maxMaxBufferLength: 600,
-      maxBufferSize: 256 * 1024 * 1024, /* 256 MB in-RAM buffer */
-      maxBufferHole: 0.5,
-      /* Assume 10 Mbps uplink so ABR picks highest quality immediately */
-      abrEwmaDefaultEstimate: 10 * 1000 * 1000,
-      startLevel: -1,          /* auto-select highest quality first */
+      maxBufferSize: 256 * 1024 * 1024,
+      maxBufferHole: 0.1,           /* tight: ignore gaps < 100ms */
+      /* ── ABR: assume 50 Mbps → picks max quality instantly ── */
+      abrEwmaDefaultEstimate: 50 * 1000 * 1000,
+      abrEwmaFastVoD: 4,
+      abrEwmaSlowVoD: 15,
+      startLevel: -1,
       capLevelToPlayerSize: false,
       testBandwidth: false,
-      /* Faster initial segment fetch */
-      manifestLoadingTimeOut: 15000,
-      manifestLoadingMaxRetry: 4,
-      levelLoadingTimeOut: 15000,
-      levelLoadingMaxRetry: 4,
-      fragLoadingTimeOut: 60000,
-      fragLoadingMaxRetry: 6,
+      /* ── Stall recovery: fastest possible ── */
+      highBufferWatchdogPeriod: 1,  /* check every 1s (default 3) */
+      nudgeOffset: 0.1,
+      nudgeMaxRetry: 5,
+      maxStarvationDelay: 4,
+      maxLoadingDelay: 4,
+      /* ── Keep-alive: reuse TCP connections across segment fetches ── */
+      fetchSetup: function(context, initParams) {
+        try { initParams.keepalive = true; } catch(_) {}
+        return new Request(context.url, initParams);
+      },
+      /* ── Loading timeouts with aggressive retry ── */
+      manifestLoadingTimeOut: 10000,
+      manifestLoadingMaxRetry: 5,
+      levelLoadingTimeOut: 10000,
+      levelLoadingMaxRetry: 5,
+      fragLoadingTimeOut: 30000,
+      fragLoadingMaxRetry: 8,
+      fragLoadingRetryDelay: 500,
     };
 
     var playerEl = document.getElementById('player');
@@ -551,9 +568,31 @@ router.get("/stream-page/:id", async (req, res) => {
     function initPlyr() {
       plyrInstance = new Plyr(playerEl, PLYR_CFG);
       plyrInstance.on('ready', function () {
-        /* Autoplay muted to respect browser policies, unmute on first user gesture */
         playerEl.muted = false;
       });
+
+      /* ── Smart fullscreen orientation ───────────────────────────────────
+         On mobile, auto-rotate to landscape for landscape videos and
+         portrait for portrait videos. Unlocks on exit.
+         Falls back silently if the API is unavailable (desktop, older iOS). */
+      if (IS_VIDEO) {
+        plyrInstance.on('enterfullscreen', function () {
+          if (!screen.orientation || typeof screen.orientation.lock !== 'function') return;
+          /* Portrait content → lock portrait; all else → landscape */
+          var orient = (CONTENT_WIDTH > 0 && CONTENT_HEIGHT > 0 && CONTENT_HEIGHT > CONTENT_WIDTH)
+            ? 'portrait'
+            : 'landscape';
+          screen.orientation.lock(orient).catch(function () {});
+        });
+        plyrInstance.on('exitfullscreen', function () {
+          try {
+            if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+              screen.orientation.unlock();
+            }
+          } catch (_) {}
+        });
+      }
+
       return plyrInstance;
     }
 

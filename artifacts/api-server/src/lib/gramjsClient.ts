@@ -1,6 +1,7 @@
 import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { ConnectionTCPFull } from "telegram/network/connection/TCPFull.js";
+import { ConnectionTCPAbridged } from "telegram/network/connection/TCPAbridged.js";
 import bigInt from "big-integer";
 import * as fs from "fs";
 import * as path from "path";
@@ -66,8 +67,10 @@ export async function getGramjsClient(): Promise<TelegramClient> {
 
     const client = new TelegramClient(new StringSession(sessionStr), API_ID, API_HASH, {
       connectionRetries: 20,
-      retryDelay: 250,           // faster retry — 250ms not 500ms
-      connection: ConnectionTCPFull,
+      retryDelay: 200,
+      // TCPAbridged: strips the 12-byte MTProto header overhead from every packet
+      // → fewer bytes per round-trip → marginally higher throughput at 80+ MB/s
+      connection: ConnectionTCPAbridged,
       proxy: proxyConfig,
       useWSS: false,
       autoReconnect: true,
