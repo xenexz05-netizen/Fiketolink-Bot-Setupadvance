@@ -1,3 +1,3 @@
-export * from "./files.js";
-export * from "./users.js";
-export * from "./broadcasts.js";
+export * from "./files";
+export * from "./users";
+export * from "./broadcasts";
