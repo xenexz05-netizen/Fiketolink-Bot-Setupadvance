@@ -35,6 +35,9 @@ async function upsertUser(ctx: any): Promise<void> {
 
 function getBaseUrl(): string {
   if (process.env.BASE_URL) return process.env.BASE_URL;
+  // Use Replit's injected public domain — required for valid Telegram inline button URLs
+  const replitDomain = process.env.REPLIT_DOMAINS?.split(",")[0]?.trim();
+  if (replitDomain) return `https://${replitDomain}`;
   return `http://localhost:${process.env.PORT || 8080}`;
 }
 
