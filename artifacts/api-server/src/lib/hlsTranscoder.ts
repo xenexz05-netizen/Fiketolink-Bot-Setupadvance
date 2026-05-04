@@ -72,28 +72,36 @@ function createSession(videoId: string, chatId: number, messageId: number, encod
   fs.mkdirSync(dir, { recursive: true });
 
   // ffmpeg args — copy path (H.264/H.265 passthrough, zero CPU):
-  // - probesize 2 MB + analyzeduration 500ms: fastest possible startup
-  // - thread_queue_size 1024: large input queue prevents ffmpeg blocking on read
-  // - -threads 2: 2 threads for muxing (safe, muxer is I/O bound not CPU)
-  // - -b:a 128k: slightly higher audio quality for smooth playback
+  // - fflags +igndts: tolerate DTS discontinuities (very common in pirated MKV/AVI)
+  //   REMOVED +discardcorrupt: was silently throwing away ALL packets in files with
+  //   DTS issues, producing empty output → ffmpeg exit 8 "format detection failure"
+  //   REMOVED +fastseek: meaningless on pipe input, can corrupt demux state
+  // - probesize 5 MB + analyzeduration 2s: robust for any container from pipe
+  // - map 0:v:0 / 0:a:0: explicit first video+audio only; ignores attachments/fonts/extra tracks
+  // - ignore_unknown: silently skip streams ffmpeg can't mux (chapters, data, etc.)
+  // - max_muxing_queue_size 4096: prevents DTS-interleave overflow on complex MKV
+  // - ar 48000: standard video sample rate (44100 can cause A/V drift in TS mux)
   const copyArgs = [
     "-y",
-    "-loglevel",          "error",
-    "-fflags",            "+genpts+discardcorrupt+fastseek",
-    "-probesize",         "1048576",       // 1 MB probe — safe for MKV/AVI/complex containers
-    "-analyzeduration",   "300000",        // 300 ms analysis — fast yet reliable
-    "-thread_queue_size", "2048",          // larger queue, zero GramJS→ffmpeg stall
-    "-threads",           "2",             // 2 threads — safe with pipe input
+    "-loglevel",          "warning",       // warning so errors appear in logs
+    "-fflags",            "+genpts+igndts", // igndts = tolerate bad DTS (pirated MKV)
+    "-probesize",         "5000000",       // 5 MB — robust for complex containers
+    "-analyzeduration",   "2000000",       // 2 s analysis — handles slow pipe start
+    "-thread_queue_size", "2048",
+    "-threads",           "2",
     "-i",                 "pipe:0",
-    "-c:v",               "copy",          // zero transcode — 0 CPU overhead
+    "-map",               "0:v:0",         // first video stream only
+    "-map",               "0:a:0",         // first audio stream only
+    "-ignore_unknown",                     // skip attachment/data/chapter streams
+    "-max_muxing_queue_size", "4096",      // prevent queue overflow on DTS reorder
+    "-c:v",               "copy",
     "-c:a",               "aac",
-    "-b:a",               "128k",
+    "-b:a",               "192k",          // 192k for clean downmix from EAC3/DTS 5.1
     "-ac",                "2",
-    "-ar",                "44100",
+    "-ar",                "48000",         // 48 kHz — standard for video, avoids drift
     "-sn",
     "-f",                 "hls",
     "-hls_time",          String(HLS_SEGMENT_TIME),
-    "-hls_target_duration", String(HLS_TARGET_DURATION),
     "-hls_list_size",     String(HLS_LIST_SIZE),
     "-hls_flags",         "independent_segments+temp_file",
     "-hls_segment_type",  "mpegts",
@@ -104,33 +112,36 @@ function createSession(videoId: string, chatId: number, messageId: number, encod
 
   const encodeArgs = [
     "-y",
-    "-loglevel",          "error",
-    "-fflags",            "+genpts+discardcorrupt+fastseek",
-    "-probesize",         "2000000",
-    "-analyzeduration",   "500000",
-    "-thread_queue_size", "1024",
+    "-loglevel",          "warning",
+    "-fflags",            "+genpts+igndts",
+    "-probesize",         "5000000",
+    "-analyzeduration",   "2000000",
+    "-thread_queue_size", "2048",
     "-threads",           "2",
     "-i",                 "pipe:0",
+    "-map",               "0:v:0",
+    "-map",               "0:a:0",
+    "-ignore_unknown",
+    "-max_muxing_queue_size", "4096",
     "-c:v",               "libx264",
-    "-preset",            "ultrafast",     // lowest CPU — stream starts in seconds
-    "-tune",              "zerolatency",   // no lookahead — instant output
-    "-crf",               "26",            // crf 26 = good quality, fast encode
+    "-preset",            "ultrafast",
+    "-tune",              "zerolatency",
+    "-crf",               "26",
     "-pix_fmt",           "yuv420p",
-    "-profile:v",         "high",          // high profile = better compression
+    "-profile:v",         "high",
     "-level",             "4.1",
-    "-maxrate",           "4000k",         // 4 Mbps ceiling — HD quality
+    "-maxrate",           "4000k",
     "-bufsize",           "8000k",
-    "-g",                 "24",            // keyframe every 1s at 24fps (=seg time)
+    "-g",                 "24",
     "-keyint_min",        "24",
     "-sc_threshold",      "0",
     "-c:a",               "aac",
-    "-b:a",               "128k",
+    "-b:a",               "192k",
     "-ac",                "2",
-    "-ar",                "44100",
+    "-ar",                "48000",
     "-sn",
     "-f",                 "hls",
     "-hls_time",          String(HLS_SEGMENT_TIME),
-    "-hls_target_duration", String(HLS_TARGET_DURATION),
     "-hls_list_size",     String(HLS_LIST_SIZE),
     "-hls_flags",         "independent_segments+temp_file",
     "-hls_segment_type",  "mpegts",
@@ -149,22 +160,20 @@ function createSession(videoId: string, chatId: number, messageId: number, encod
     done: false, failed: false,
   };
 
-  let needsReencode = false;
-
   ff.stderr?.on("data", (d: Buffer) => {
     const msg = d.toString().trim();
     if (!msg) return;
-    logger.debug({ videoId }, `ffmpeg: ${msg.slice(0, 200)}`);
-    if (msg.includes("codec copy is not supported") || msg.includes("Error while opening encoder")) {
-      needsReencode = true;
-    }
+    // Log at warn so ffmpeg errors always appear in production logs
+    logger.warn({ videoId, encode }, `ffmpeg: ${msg.slice(0, 300)}`);
   });
 
   ff.on("close", (code) => {
-    logger.info({ videoId, code }, "ffmpeg HLS exited");
+    logger.info({ videoId, code, encode }, "ffmpeg HLS exited");
     session.done = true;
-    if (code !== 0 && code !== null && !encode && needsReencode && !session.failed) {
-      logger.info({ videoId }, "ffmpeg: restarting with encode (copy failed)");
+    if (code !== 0 && code !== null && !encode && !session.failed) {
+      // ANY copy-mode failure → auto-retry with full encode.
+      // Don't wait for specific error messages — exit code alone is enough signal.
+      logger.info({ videoId, code }, "ffmpeg copy failed → auto-retry with encode");
       sessions.delete(videoId);
       try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
       const s2 = createSession(videoId, chatId, messageId, true);
@@ -181,9 +190,11 @@ function createSession(videoId: string, chatId: number, messageId: number, encod
 
   if (ff.stdin) {
     ff.stdin.on("error", (err) => {
-      if ((err as any).code !== "EPIPE" && (err as any).code !== "ERR_STREAM_DESTROYED") {
-        logger.error({ err, videoId }, "ffmpeg stdin error");
-      }
+      const errCode = (err as any).code;
+      // EPIPE / ERR_STREAM_DESTROYED = ffmpeg closed stdin normally (it finished or
+      // exited). These are NOT failures — do NOT set session.failed here.
+      if (errCode === "EPIPE" || errCode === "ERR_STREAM_DESTROYED") return;
+      logger.error({ err, videoId }, "ffmpeg stdin error");
       session.failed = true;
     });
   }

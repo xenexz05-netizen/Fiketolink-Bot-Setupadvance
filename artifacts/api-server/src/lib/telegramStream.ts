@@ -135,6 +135,9 @@ export async function streamTelegramFile(
       res.setHeader("Content-Length", String(chunkSize));
       res.setHeader("Content-Type",   contentType);
       if (isDownload) res.setHeader("Content-Disposition", contentDisposition(fileName || "file", true));
+      // Flush headers immediately so browser shows download dialog / video duration bar
+      // without waiting for first data chunk (which can take 3-5s cold-start)
+      res.flushHeaders();
 
       try {
         await streamFileByMessage(chatId, messageId, write, start, chunkSize);
@@ -151,6 +154,9 @@ export async function streamTelegramFile(
     res.setHeader("Content-Type",   contentType);
     if (fileSize) res.setHeader("Content-Length", String(fileSize));
     res.setHeader("Content-Disposition", contentDisposition(fileName || "file", isDownload));
+    // Flush headers immediately — browser shows Save-As dialog / download bar right away
+    // without the 3-5s wait for the first Telegram data chunk (cold-start DC connection)
+    res.flushHeaders();
 
     try {
       await streamFileByMessage(chatId, messageId, write);
