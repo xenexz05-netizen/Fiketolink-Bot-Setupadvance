@@ -288,6 +288,25 @@ export async function getSegmentFile(videoId: string, segName: string, req?: any
   return p;
 }
 
+/** Live status of an HLS session — polled by the client progress bar every 300 ms */
+export function getSessionStatus(videoId: string): {
+  segments: number; prebufferNeeded: number; ready: boolean; failed: boolean;
+} {
+  const s = sessions.get(videoId);
+  if (!s) return { segments: 0, prebufferNeeded: HLS_PREBUFFER_SEGS, ready: false, failed: false };
+  let segments = 0;
+  try {
+    segments = fs.readdirSync(s.dir)
+      .filter(f => f.endsWith(".ts") && !f.includes(".tmp")).length;
+  } catch {}
+  return {
+    segments,
+    prebufferNeeded: HLS_PREBUFFER_SEGS,
+    ready: s.done || segments >= HLS_PREBUFFER_SEGS,
+    failed: s.failed,
+  };
+}
+
 // ── Exported cleanup — used by cleanupJob for RAM management ─────────────────
 // Only kills sessions that have been idle for at least `minIdleMs`.
 // Sessions accessed within the last `minIdleMs` ms are considered ACTIVE and

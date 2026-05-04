@@ -6,7 +6,7 @@ import * as fs from "fs";
 import { streamTelegramFile } from "../lib/telegramStream.js";
 import { streamVideoFast } from "../lib/ffmpegStream.js";
 import { getProgress } from "../lib/videoCache.js";
-import { readPlaylist, getSegmentFile } from "../lib/hlsTranscoder.js";
+import { readPlaylist, getSegmentFile, getSessionStatus } from "../lib/hlsTranscoder.js";
 import { formatFileSize, getFileTypeLabel } from "../lib/fileUtils.js";
 
 const router = Router();
@@ -100,6 +100,12 @@ router.get("/hls/:id/index.m3u8", async (req, res) => {
   } finally {
     res.off("error", onErr);
   }
+});
+
+/* ── Specific sub-routes BEFORE the wildcard :seg route ── */
+router.get("/hls/:id/status", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json(getSessionStatus(req.params.id!));
 });
 
 router.get("/hls/:id/:seg", async (req, res) => {
@@ -312,17 +318,20 @@ router.get("/stream-page/:id", async (req, res) => {
     /* ── HLS loading overlay ── */
     .hls-loading {
       position: absolute; inset: 0; display: flex; flex-direction: column;
-      align-items: center; justify-content: center; gap: 14px;
-      background: rgba(0,0,0,.7); z-index: 10; border-radius: 20px;
+      align-items: center; justify-content: center; gap: 12px;
+      background: rgba(0,0,0,.88); z-index: 10; border-radius: 20px; padding: 24px;
     }
     .hls-loading.hidden { display: none; }
     .hls-spinner {
-      width: 40px; height: 40px; border: 3px solid rgba(0,255,106,.2);
+      width: 36px; height: 36px; border: 3px solid rgba(0,255,106,.2);
       border-top-color: #00ff6a; border-radius: 50%;
       animation: spin .8s linear infinite;
     }
-    .hls-loading p { color: var(--muted); font-size: .85rem; }
-    @keyframes spin { to { transform: rotate(360deg); } }
+    .hls-loading p   { color: #fff; font-size: .85rem; margin: 0; font-weight: 500; }
+    .hls-bar-wrap    { width: min(280px,80vw); background: rgba(255,255,255,.12); border-radius: 6px; height: 5px; overflow: hidden; }
+    .hls-bar         { height: 100%; width: 0%; background: #00ff6a; border-radius: 6px; transition: width .28s ease; }
+    .hls-sub         { color: rgba(255,255,255,.4); font-size: .72rem; font-variant-numeric: tabular-nums; }
+    @keyframes spin  { to { transform: rotate(360deg); } }
 
     /* ── Image ── */
     .image-wrap { display: flex; justify-content: center; padding: 10px; background: #000; border-radius: 20px; margin: 20px 0; border: 1px solid rgba(0,255,106,.13); }
@@ -450,7 +459,13 @@ router.get("/stream-page/:id", async (req, res) => {
 
     ${isVideo ? `
     <div class="player-wrap" id="player-wrap">
-      ${useHlsForVideo ? `<div class="hls-loading" id="hls-loading"><div class="hls-spinner"></div><p>Starting stream… (remuxing for browser)</p></div>` : ""}
+      ${useHlsForVideo ? `
+      <div class="hls-loading" id="hls-loading">
+        <div class="hls-spinner"></div>
+        <p id="hls-label">Starting stream…</p>
+        <div class="hls-bar-wrap"><div class="hls-bar" id="hls-bar"></div></div>
+        <span class="hls-sub" id="hls-sub">preparing segments</span>
+      </div>` : ""}
       <video id="player" playsinline preload="auto" crossorigin="anonymous"></video>
     </div>
     ` : isAudio ? `
@@ -505,6 +520,8 @@ router.get("/stream-page/:id", async (req, res) => {
     /* Content dimensions — used for smart fullscreen orientation */
     var CONTENT_WIDTH  = ${JSON.stringify(file.width  || 0)};
     var CONTENT_HEIGHT = ${JSON.stringify(file.height || 0)};
+    /* File ID — used for HLS status polling */
+    var FILE_ID = ${JSON.stringify(file.id)};
 
     /* ── Plyr config ── */
     var PLYR_CFG = {
@@ -560,10 +577,11 @@ router.get("/stream-page/:id", async (req, res) => {
       fragLoadingRetryDelay: 500,
     };
 
-    var playerEl = document.getElementById('player');
+    var playerEl     = document.getElementById('player');
     var hlsLoadingEl = document.getElementById('hls-loading');
     var plyrInstance = null;
     var hlsInstance  = null;
+    var hlsPoll      = null;  /* HLS progress bar polling interval */
 
     function initPlyr() {
       plyrInstance = new Plyr(playerEl, PLYR_CFG);
@@ -597,12 +615,38 @@ router.get("/stream-page/:id", async (req, res) => {
     }
 
     function hideLoader() {
+      if (hlsPoll) { clearInterval(hlsPoll); hlsPoll = null; }
       if (hlsLoadingEl) hlsLoadingEl.classList.add('hidden');
     }
 
     /* ══ VIDEO ══ */
     if (IS_VIDEO && playerEl) {
       if (USE_HLS) {
+        /* ── HLS progress bar: poll /api/hls/:id/status every 300 ms ── */
+        var _barEl   = document.getElementById('hls-bar');
+        var _labelEl = document.getElementById('hls-label');
+        var _subEl   = document.getElementById('hls-sub');
+        var _t0      = Date.now();
+        hlsPoll = setInterval(function () {
+          fetch('/api/hls/' + FILE_ID + '/status', { cache: 'no-store' })
+            .then(function (r) { return r.json(); })
+            .then(function (d) {
+              var secs = ((Date.now() - _t0) / 1000).toFixed(1);
+              if (d.failed) {
+                if (_labelEl) _labelEl.textContent = 'Stream failed — retrying…';
+                if (_subEl)   _subEl.textContent   = '';
+                clearInterval(hlsPoll); hlsPoll = null; return;
+              }
+              var pct = d.prebufferNeeded > 0
+                ? Math.min(100, Math.round((d.segments / d.prebufferNeeded) * 100))
+                : 0;
+              if (_barEl)   _barEl.style.width     = pct + '%';
+              if (_subEl)   _subEl.textContent     = d.segments + ' / ' + d.prebufferNeeded + ' segments  ·  ' + secs + 's';
+              if (d.ready) { clearInterval(hlsPoll); hlsPoll = null; }
+            })
+            .catch(function () {});
+        }, 300);
+
         /* Non-native format → HLS via ffmpeg transcode */
         if (typeof Hls !== 'undefined' && Hls.isSupported()) {
           hlsInstance = new Hls(HLS_CFG);
