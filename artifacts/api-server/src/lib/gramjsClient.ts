@@ -68,9 +68,9 @@ export async function getGramjsClient(): Promise<TelegramClient> {
     const client = new TelegramClient(new StringSession(sessionStr), API_ID, API_HASH, {
       connectionRetries: 20,
       retryDelay: 200,
-      // TCPAbridged: strips the 12-byte MTProto header overhead from every packet
-      // → fewer bytes per round-trip → marginally higher throughput at 80+ MB/s
-      connection: ConnectionTCPAbridged,
+      // TCPFull: matches the session auth keys stored on disk — DO NOT change
+      // switching transports invalidates the MTProto auth key → "invalid auth key" errors
+      connection: ConnectionTCPFull,
       proxy: proxyConfig,
       useWSS: false,
       autoReconnect: true,

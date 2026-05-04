@@ -450,7 +450,7 @@ router.get("/stream-page/:id", async (req, res) => {
 
     ${isVideo ? `
     <div class="player-wrap" id="player-wrap">
-      ${useHlsForVideo ? `<div class="hls-loading" id="hls-loading"><div class="hls-spinner"></div><p>Preparing stream…</p></div>` : ""}
+      ${useHlsForVideo ? `<div class="hls-loading" id="hls-loading"><div class="hls-spinner"></div><p>Starting stream… (remuxing for browser)</p></div>` : ""}
       <video id="player" playsinline preload="auto" crossorigin="anonymous"></video>
     </div>
     ` : isAudio ? `
